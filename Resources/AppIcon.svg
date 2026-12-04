@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Apple native macOS continuous squircle (824x824 centered in 1024x1024, cornerRadius=185.4) -->
+    <path id="squircle" d="
+      M 924.00 512.00
+      L 924.00 640.59
+      C 924.00 722.19, 924.00 763.00, 910.11 806.92
+      C 892.66 854.88, 854.88 892.66, 806.92 910.11
+      C 763.00 924.00, 722.19 924.00, 640.59 924.00
+      L 383.41 924.00
+      C 301.81 924.00, 261.00 924.00, 217.08 910.11
+      C 169.12 892.66, 131.34 854.88, 113.89 806.92
+      C 100.00 763.00, 100.00 722.19, 100.00 640.59
+      L 100.00 383.41
+      C 100.00 301.81, 100.00 261.00, 113.89 217.08
+      C 131.34 169.12, 169.12 131.34, 217.08 113.89
+      C 261.00 100.00, 301.81 100.00, 383.41 100.00
+      L 640.59 100.00
+      C 722.19 100.00, 763.00 100.00, 806.92 113.89
+      C 854.88 131.34, 892.66 169.12, 910.11 217.08
+      C 924.00 261.00, 924.00 301.81, 924.00 383.41 Z" />
+
+    <clipPath id="squircleClip">
+      <use href="#squircle" />
+    </clipPath>
+
+    <!-- Bold, high-legibility 3-panel triptych (shared silhouette with menu bar icon) -->
+    <path id="leftPanel" d="M 184.00 348.00 Q 184.00 320.00 211.08 327.10 L 284.72 346.42 Q 306.00 352.00 306.00 374.00 L 306.00 650.00 Q 306.00 672.00 284.72 677.58 L 211.08 696.90 Q 184.00 704.00 184.00 676.00 Z" />
+    <path id="centerPanel" d="M 344.00 386.00 Q 344.00 356.00 374.00 356.00 L 650.00 356.00 Q 680.00 356.00 680.00 386.00 L 680.00 638.00 Q 680.00 668.00 650.00 668.00 L 374.00 668.00 Q 344.00 668.00 344.00 638.00 Z" />
+    <path id="rightPanel" d="M 718.00 374.00 Q 718.00 352.00 739.28 346.42 L 812.92 327.10 Q 840.00 320.00 840.00 348.00 L 840.00 676.00 Q 840.00 704.00 812.92 696.90 L 739.28 677.58 Q 718.00 672.00 718.00 650.00 Z" />
+
+    <!-- Drop shadows -->
+    <filter id="dockShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#000000" flood-opacity="0.42" />
+    </filter>
+    <filter id="panelShadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="12" stdDeviation="13" flood-color="#000000" flood-opacity="0.48" />
+    </filter>
+
+    <!-- Background & ambient glow gradients -->
+    <linearGradient id="bgGrad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161C2E" />
+      <stop offset="55%" stop-color="#0D111D" />
+      <stop offset="100%" stop-color="#070911" />
+    </linearGradient>
+
+    <radialGradient id="centerAmbient" cx="512" cy="585" r="380" gradientTransform="translate(0 200) scale(1 0.658)" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="leftAmbient" cx="245" cy="540" r="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="rightAmbient" cx="779" cy="540" r="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Panel fills & rims -->
+    <linearGradient id="leftFill" x1="184" y1="320" x2="306" y2="704" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5F3FC" stop-opacity="0.96" />
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="leftRim" x1="184" y1="320" x2="306" y2="704" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="#99F6E4" stop-opacity="0.45" />
+    </linearGradient>
+
+    <linearGradient id="rightFill" x1="840" y1="320" x2="718" y2="704" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D1DAFF" stop-opacity="0.96" />
+      <stop offset="55%" stop-color="#818CF8" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="rightRim" x1="840" y1="320" x2="718" y2="704" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.80" />
+      <stop offset="100%" stop-color="#C7D2FE" stop-opacity="0.45" />
+    </linearGradient>
+
+    <linearGradient id="centerFill" x1="512" y1="356" x2="512" y2="668" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.99" />
+      <stop offset="58%" stop-color="#E8F4FF" stop-opacity="0.97" />
+      <stop offset="100%" stop-color="#C4E4FC" stop-opacity="0.96" />
+    </linearGradient>
+    <linearGradient id="centerRim" x1="512" y1="356" x2="512" y2="668" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1.0" />
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.65" />
+    </linearGradient>
+
+    <linearGradient id="rimGrad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DCECFF" stop-opacity="0.24" />
+      <stop offset="35%" stop-color="#AFCAF0" stop-opacity="0.09" />
+      <stop offset="100%" stop-color="#96AFDC" stop-opacity="0.05" />
+    </linearGradient>
+  </defs>
+
+  <use href="#squircle" fill="#0A0D16" filter="url(#dockShadow)" />
+
+  <g clip-path="url(#squircleClip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#bgGrad)" />
+    <rect x="100" y="100" width="824" height="824" fill="url(#centerAmbient)" />
+    <rect x="100" y="100" width="824" height="824" fill="url(#leftAmbient)" />
+    <rect x="100" y="100" width="824" height="824" fill="url(#rightAmbient)" />
+
+    <use href="#leftPanel" fill="#0A0E18" fill-opacity="0.9" filter="url(#panelShadow)" />
+    <use href="#leftPanel" fill="url(#leftFill)" stroke="url(#leftRim)" stroke-width="3" />
+
+    <use href="#rightPanel" fill="#0A0E18" fill-opacity="0.9" filter="url(#panelShadow)" />
+    <use href="#rightPanel" fill="url(#rightFill)" stroke="url(#rightRim)" stroke-width="3" />
+
+    <use href="#centerPanel" fill="#0A0E18" fill-opacity="0.9" filter="url(#panelShadow)" />
+    <use href="#centerPanel" fill="url(#centerFill)" stroke="url(#centerRim)" stroke-width="3" />
+
+    <use href="#squircle" stroke="url(#rimGrad)" stroke-width="3" />
+  </g>
+</svg>

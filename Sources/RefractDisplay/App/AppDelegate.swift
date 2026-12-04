@@ -83,10 +83,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenuBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "rectangle.split.3x1", accessibilityDescription: "Refract Display")
-            button.image?.isTemplate = true
+            button.image = makeMenuBarIcon()
+            button.image?.accessibilityDescription = "Refract Display"
         }
         statusItem = item
+    }
+
+    /// Vector template icon matching the app icon's 3-panel triptych silhouette.
+    private func makeMenuBarIcon() -> NSImage {
+        let size = NSSize(width: 21, height: 15)
+        let image = NSImage(size: size, flipped: true) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+
+            // Map the app icon's 1024x1024 triptych bounds (x: 184..840, y: 320..704) into 19x11pt
+            let scale: CGFloat = 19.0 / 656.0
+            let ox: CGFloat = 1.0 - 184.0 * scale
+            let oy: CGFloat = 2.0 - 320.0 * scale
+
+            func addRoundedPolygon(_ points: [CGPoint], radii: [CGFloat]) {
+                let n = points.count
+                let path = CGMutablePath()
+                for i in 0..<n {
+                    let prev = points[(i - 1 + n) % n]
+                    let curr = points[i]
+                    let next = points[(i + 1) % n]
+                    let r = radii[i]
+
+                    let v1 = CGPoint(x: prev.x - curr.x, y: prev.y - curr.y)
+                    let v2 = CGPoint(x: next.x - curr.x, y: next.y - curr.y)
+                    let len1 = hypot(v1.x, v1.y)
+                    let len2 = hypot(v2.x, v2.y)
+                    let d = min(r, len1 * 0.42, len2 * 0.42)
+
+                    let pStart = CGPoint(x: (curr.x + v1.x / len1 * d) * scale + ox,
+                                         y: (curr.y + v1.y / len1 * d) * scale + oy)
+                    let pCtrl = CGPoint(x: curr.x * scale + ox, y: curr.y * scale + oy)
+                    let pEnd = CGPoint(x: (curr.x + v2.x / len2 * d) * scale + ox,
+                                       y: (curr.y + v2.y / len2 * d) * scale + oy)
+                    if i == 0 {
+                        path.move(to: pStart)
+                    } else {
+                        path.addLine(to: pStart)
+                    }
+                    path.addQuadCurve(to: pEnd, control: pCtrl)
+                }
+                path.closeSubpath()
+                ctx.addPath(path)
+            }
+
+            ctx.setFillColor(NSColor.black.cgColor)
+            addRoundedPolygon(
+                [CGPoint(x: 184, y: 320), CGPoint(x: 306, y: 352), CGPoint(x: 306, y: 672), CGPoint(x: 184, y: 704)],
+                radii: [28, 22, 22, 28]
+            )
+            addRoundedPolygon(
+                [CGPoint(x: 344, y: 356), CGPoint(x: 680, y: 356), CGPoint(x: 680, y: 668), CGPoint(x: 344, y: 668)],
+                radii: [30, 30, 30, 30]
+            )
+            addRoundedPolygon(
+                [CGPoint(x: 718, y: 352), CGPoint(x: 840, y: 320), CGPoint(x: 840, y: 704), CGPoint(x: 718, y: 672)],
+                radii: [22, 28, 28, 22]
+            )
+            ctx.fillPath()
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     private func rebuildStatusMenu() {

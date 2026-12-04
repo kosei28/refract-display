@@ -60,6 +60,8 @@ open build/RefractDisplay.app
 .
 ├── Package.swift
 ├── Resources/
+│   ├── AppIcon.svg                  # アプリアイコン（ベクター原稿）
+│   ├── AppIcon.icns                 # macOS バンドル用アイコン
 │   └── Info.plist                   # アプリバンドル設定・権限説明
 ├── scripts/
 │   ├── build_app.sh                 # Release ビルド・.app パッケージ化・署名
