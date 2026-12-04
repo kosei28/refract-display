@@ -154,17 +154,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildStatusMenu() {
         let menu = NSMenu()
 
-        let statusLine = NSMenuItem(title: controller.statusMessage, action: nil, keyEquivalent: "")
-        statusLine.isEnabled = false
-        menu.addItem(statusLine)
+        menu.addItem(makeStatusHeaderItem(title: controller.statusMessage, isRunning: controller.isRunning))
         menu.addItem(.separator())
 
-        let toggleTitle = controller.isRunning ? "停止 (⌃⌥⌘Esc)" : "開始"
-        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(menuToggleSession), keyEquivalent: "")
+        let toggleItem = NSMenuItem(
+            title: controller.isRunning ? "停止" : "開始",
+            action: #selector(menuToggleSession),
+            keyEquivalent: controller.isRunning ? "\u{1B}" : ""
+        )
+        if controller.isRunning {
+            toggleItem.keyEquivalentModifierMask = [.control, .option, .command]
+        }
         toggleItem.target = self
         menu.addItem(toggleItem)
-
-        menu.addItem(.separator())
 
         let panelItem = NSMenuItem(title: "コントロールパネルを表示", action: #selector(menuShowControlPanel), keyEquivalent: ",")
         panelItem.target = self
@@ -177,6 +179,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         statusItem?.menu = menu
+    }
+
+    private func makeStatusHeaderItem(title: String, isRunning: Bool) -> NSMenuItem {
+        let item = NSMenuItem()
+        let container = NSView()
+
+        let dotConfig = NSImage.SymbolConfiguration(pointSize: 7, weight: .regular)
+        let dotView = NSImageView()
+        dotView.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(dotConfig)
+        dotView.contentTintColor = isRunning ? .systemGreen : .secondaryLabelColor
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        label.textColor = .labelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(dotView)
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            dotView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            dotView.centerYAnchor.constraint(equalTo: label.centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4)
+        ])
+        container.frame = NSRect(origin: .zero, size: container.fittingSize)
+        item.view = container
+        return item
     }
 
     private func setupControlWindow() {
