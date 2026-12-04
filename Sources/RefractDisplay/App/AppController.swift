@@ -47,11 +47,19 @@ final class AppController: ObservableObject {
     private let outputController: OutputWindowController
 
     private var reconfigDebounceWorkItem: DispatchWorkItem?
+    private var resumeWorkItem: DispatchWorkItem?
     private var screenParamsObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var permissionPollTimer: Timer?
     private var lastArrangedPhysicalIDs: Set<CGDirectDisplayID> = []
     private let screenRecordingPromptedKey = "didPromptScreenRecording"
     private var isLoadingPreferences = false
+    private var isSuspendedForSystemEvent = false
+    private var suspendedSettings: AppliedSessionSettings?
+    private var isSystemAsleep = false
+    private var isScreenAsleep = false
+    private var isScreenLocked = false
 
     private enum PrefKey {
         static let presetID = "pref.selectedPresetID"
@@ -86,13 +94,20 @@ final class AppController: ObservableObject {
         }
         captureManager.onStreamError = { [weak self] index, err in
             Task { @MainActor [weak self] in
-                self?.errorMessage = "キャプチャエラー（画面 #\(index + 1)）: \(err.localizedDescription)"
+                guard let self = self,
+                      self.isRunning,
+                      !self.isSuspendedForSystemEvent,
+                      !self.isScreenLocked,
+                      !self.isSystemAsleep,
+                      !self.isScreenAsleep else { return }
+                self.errorMessage = "キャプチャエラー（画面 #\(index + 1)）: \(err.localizedDescription)"
             }
         }
 
         refreshPermissions()
         refreshPhysicalDisplays()
         registerDisplayReconfigurationCallback()
+        setupSystemLifecycleObservers()
 
         screenParamsObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -100,7 +115,9 @@ final class AppController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self, self.isRunning else { return }
+                guard let self = self,
+                      self.isRunning,
+                      !self.isSuspendedForSystemEvent else { return }
                 self.repositionOutputWindows()
             }
         }
@@ -330,12 +347,31 @@ final class AppController: ObservableObject {
     // MARK: - Session Lifecycle
 
     func startSession() async {
+        await startSession(using: nil)
+    }
+
+    private func startSession(using overrideSettings: AppliedSessionSettings?) async {
         guard !isTransitioning else { return }
+        resumeWorkItem?.cancel()
+        resumeWorkItem = nil
+        isSuspendedForSystemEvent = false
+        suspendedSettings = nil
         isTransitioning = true
         errorMessage = nil
         refreshPhysicalDisplays()
 
-        let settings = currentDraftSettings
+        var settings = overrideSettings ?? currentDraftSettings
+        if overrideSettings != nil,
+           let target = settings.targetDisplayID,
+           !physicalDisplays.contains(where: { $0.displayID == target }) {
+            if let savedName = preferredTargetDisplayName,
+               let matched = physicalDisplays.first(where: { $0.name == savedName }) {
+                settings.targetDisplayID = matched.displayID
+                selectedTargetDisplayID = matched.displayID
+            } else {
+                settings.targetDisplayID = effectiveDraftTargetDisplayID
+            }
+        }
         statusMessage = "仮想ディスプレイ \(settings.preset.screens.count) 枚を作成中..."
         defer {
             isTransitioning = false
@@ -413,6 +449,12 @@ final class AppController: ObservableObject {
     }
 
     func stopSession() async {
+        resumeWorkItem?.cancel()
+        resumeWorkItem = nil
+        reconfigDebounceWorkItem?.cancel()
+        reconfigDebounceWorkItem = nil
+        isSuspendedForSystemEvent = false
+        suspendedSettings = nil
         isRunning = false
         appliedSettings = nil
         isolationManager.stopAll()
@@ -426,6 +468,12 @@ final class AppController: ObservableObject {
     }
 
     func stopSessionSynchronously() {
+        resumeWorkItem?.cancel()
+        resumeWorkItem = nil
+        reconfigDebounceWorkItem?.cancel()
+        reconfigDebounceWorkItem = nil
+        isSuspendedForSystemEvent = false
+        suspendedSettings = nil
         isRunning = false
         appliedSettings = nil
         isolationManager.stopAll()
@@ -536,12 +584,26 @@ final class AppController: ObservableObject {
     }
 
     private func handleDisplayReconfiguration() {
+        guard !isSuspendedForSystemEvent, !isSystemAsleep, !isScreenAsleep, !isScreenLocked else { return }
         reconfigDebounceWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
+                guard let self = self,
+                      !self.isSuspendedForSystemEvent,
+                      !self.isSystemAsleep,
+                      !self.isScreenAsleep,
+                      !self.isScreenLocked else { return }
                 self.refreshPhysicalDisplays()
-                if self.isRunning, let settings = self.appliedSettings {
+                if self.isRunning, var settings = self.appliedSettings {
+                    // Re-resolve target display by name if its CGDirectDisplayID changed on reconnect
+                    if let currentTarget = settings.targetDisplayID,
+                       !self.physicalDisplays.contains(where: { $0.displayID == currentTarget }),
+                       let savedName = self.preferredTargetDisplayName,
+                       let matched = self.physicalDisplays.first(where: { $0.name == savedName }) {
+                        settings.targetDisplayID = matched.displayID
+                        self.appliedSettings = settings
+                        self.selectedTargetDisplayID = matched.displayID
+                    }
                     let currentPhys = Set(self.physicalDisplays.map { $0.displayID })
                     if currentPhys != self.lastArrangedPhysicalIDs {
                         self.rearrangeAndApplyOutput(using: settings, refreshDisplays: false)
@@ -553,5 +615,136 @@ final class AppController: ObservableObject {
         }
         reconfigDebounceWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
+    }
+
+    // MARK: - Sleep / Wake & Screen Lock / Unlock Lifecycle
+
+    private static func isSessionScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
+    }
+
+    private func setupSystemLifecycleObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        let dnc = DistributedNotificationCenter.default()
+
+        let wsPairs: [(Notification.Name, () -> Void)] = [
+            (NSWorkspace.willSleepNotification, { [weak self] in
+                self?.isSystemAsleep = true
+                self?.suspendSessionForSystemEvent(reason: "willSleep")
+            }),
+            (NSWorkspace.screensDidSleepNotification, { [weak self] in
+                self?.isScreenAsleep = true
+                self?.suspendSessionForSystemEvent(reason: "screensDidSleep")
+            }),
+            (NSWorkspace.sessionDidResignActiveNotification, { [weak self] in
+                self?.isScreenLocked = true
+                self?.suspendSessionForSystemEvent(reason: "sessionResignActive")
+            }),
+            (NSWorkspace.didWakeNotification, { [weak self] in
+                self?.isSystemAsleep = false
+                self?.scheduleResumeIfReady(reason: "didWake")
+            }),
+            (NSWorkspace.screensDidWakeNotification, { [weak self] in
+                self?.isScreenAsleep = false
+                self?.scheduleResumeIfReady(reason: "screensDidWake")
+            }),
+            (NSWorkspace.sessionDidBecomeActiveNotification, { [weak self] in
+                self?.isScreenLocked = false
+                self?.isSystemAsleep = false
+                self?.isScreenAsleep = false
+                self?.scheduleResumeIfReady(reason: "sessionBecomeActive")
+            })
+        ]
+
+        for (name, handler) in wsPairs {
+            let obs = ws.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in handler() }
+            }
+            workspaceObservers.append(obs)
+        }
+
+        let lockObs = dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isScreenLocked = true
+                self?.suspendSessionForSystemEvent(reason: "screenIsLocked")
+            }
+        }
+        let unlockObs = dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isScreenLocked = false
+                self?.isSystemAsleep = false
+                self?.isScreenAsleep = false
+                self?.scheduleResumeIfReady(reason: "screenIsUnlocked")
+            }
+        }
+        distributedObservers.append(contentsOf: [lockObs, unlockObs])
+    }
+
+    private func suspendSessionForSystemEvent(reason: String) {
+        resumeWorkItem?.cancel()
+        resumeWorkItem = nil
+        reconfigDebounceWorkItem?.cancel()
+        reconfigDebounceWorkItem = nil
+
+        guard isRunning, !isSuspendedForSystemEvent else { return }
+        AppLogger.log("Suspending session for system event: \(reason)")
+        isSuspendedForSystemEvent = true
+        suspendedSettings = appliedSettings
+
+        // Tear down virtual displays immediately so macOS presents the lock screen
+        // cleanly on the real physical display rather than on a hidden virtual display.
+        isolationManager.stopAll()
+        outputController.hide()
+        virtualDisplayManager.destroyAll()
+        Task { [weak self] in
+            await self?.captureManager.stopCapturing()
+        }
+
+        statusMessage = "待機中（ロック／スリープ）"
+        onStateChanged?()
+    }
+
+    private func scheduleResumeIfReady(reason: String) {
+        guard isRunning, isSuspendedForSystemEvent else { return }
+        guard !isSystemAsleep, !isScreenAsleep, !isScreenLocked, !Self.isSessionScreenLocked() else {
+            AppLogger.log("Deferring resume (\(reason)): still locked or asleep")
+            return
+        }
+
+        resumeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.resumeSessionAfterSystemEvent()
+            }
+        }
+        resumeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
+    }
+
+    private func resumeSessionAfterSystemEvent() async {
+        guard isRunning,
+              isSuspendedForSystemEvent,
+              !isTransitioning,
+              !isSystemAsleep,
+              !isScreenAsleep,
+              !isScreenLocked,
+              !Self.isSessionScreenLocked(),
+              let saved = suspendedSettings ?? appliedSettings else {
+            return
+        }
+
+        AppLogger.log("Resuming session after unlock/wake")
+        await startSession(using: saved)
     }
 }
