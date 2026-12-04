@@ -7,17 +7,16 @@ struct LivePreviewRepresentable: NSViewRepresentable {
     let frameStore: FrameStore
     let config: CompositorConfig
 
-    func makeNSView(context: Context) -> MetalCompositorView {
-        MetalCompositorView(
+    func makeNSView(context: Context) -> PreviewMetalView {
+        PreviewMetalView(
             frame: .zero,
             device: device,
             frameStore: frameStore,
-            config: config,
-            useTimerDrivenLoop: true
+            config: config
         )
     }
 
-    func updateNSView(_ nsView: MetalCompositorView, context: Context) {
+    func updateNSView(_ nsView: PreviewMetalView, context: Context) {
         nsView.updateConfig(config)
     }
 }
@@ -114,7 +113,6 @@ struct ControlPanelView: View {
                 config: controller.previewCompositorConfig
             )
             .aspectRatio(targetDisplayAspectRatio, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
                     .stroke(Color.primary.opacity(0.18), lineWidth: 1)

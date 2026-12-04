@@ -1,4 +1,6 @@
 import Foundation
+import AppKit
+import QuartzCore
 import Metal
 import MetalKit
 import simd
@@ -72,7 +74,6 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
     private let frameStore: FrameStore
 
     var config: CompositorConfig
-    var onDrawableSizeChanged: (() -> Void)?
 
     init?(device: MTLDevice, frameStore: FrameStore, config: CompositorConfig = CompositorConfig()) {
         guard let queue = device.makeCommandQueue() else { return nil }
@@ -107,20 +108,33 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        onDrawableSizeChanged?()
-    }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        guard let drawable = view.currentDrawable,
-              let passDesc = view.currentRenderPassDescriptor,
-              let commandBuffer = commandQueue.makeCommandBuffer(),
+        guard let drawable = view.currentDrawable else { return }
+        let backingScale = Float(view.window?.backingScaleFactor ?? 2.0)
+        render(into: drawable, drawableSize: view.drawableSize, backingScale: backingScale, config: config)
+    }
+
+    func render(
+        into drawable: CAMetalDrawable,
+        drawableSize: CGSize,
+        backingScale: Float,
+        config: CompositorConfig
+    ) {
+        let passDesc = MTLRenderPassDescriptor()
+        passDesc.colorAttachments[0].texture = drawable.texture
+        passDesc.colorAttachments[0].loadAction = .clear
+        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        passDesc.colorAttachments[0].storeAction = .store
+
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) else {
             return
         }
 
-        let canvasW = max(1.0, Float(view.drawableSize.width))
-        let canvasH = max(1.0, Float(view.drawableSize.height))
+        let canvasW = max(1.0, Float(drawableSize.width))
+        let canvasH = max(1.0, Float(drawableSize.height))
 
         let specs = config.preset.screens
         guard !specs.isEmpty else {
@@ -181,7 +195,6 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
                 encoder.setFragmentTexture(frame.texture, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             } else {
-                let backingScale = Float(view.window?.backingScaleFactor ?? 2.0)
                 var uniforms = PlaceholderUniforms(
                     fillColor: SIMD4<Float>(0.08, 0.09, 0.12, 1.0),
                     borderColor: SIMD4<Float>(0.34, 0.38, 0.46, 1.0),
@@ -201,47 +214,28 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
     }
 }
 
+/// Fullscreen 60fps CVDisplayLink-driven output view for the isolated physical display.
 final class MetalCompositorView: MTKView {
     private var renderer: MetalCompositorRenderer?
-    private let frameStore: FrameStore
-    private let useTimerDrivenLoop: Bool
-    private var drawTimer: Timer?
-    private var needsStaticRedraw: Bool = true
-    private var lastHadFrames: Bool = false
 
     init(
         frame: CGRect,
         device: MTLDevice,
         frameStore: FrameStore,
-        config: CompositorConfig = CompositorConfig(),
-        useTimerDrivenLoop: Bool = false
+        config: CompositorConfig = CompositorConfig()
     ) {
-        self.frameStore = frameStore
-        self.useTimerDrivenLoop = useTimerDrivenLoop
         super.init(frame: frame, device: device)
         self.colorPixelFormat = .bgra8Unorm
         self.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         self.preferredFramesPerSecond = 60
         self.framebufferOnly = true
         self.layer?.isOpaque = true
+        self.isPaused = false
+        self.enableSetNeedsDisplay = false
 
         if let r = MetalCompositorRenderer(device: device, frameStore: frameStore, config: config) {
-            r.onDrawableSizeChanged = { [weak self] in
-                self?.needsStaticRedraw = true
-            }
             self.renderer = r
             self.delegate = r
-        }
-
-        if useTimerDrivenLoop {
-            // Explicit manual draw mode driven by a RunLoop timer so virtual displays
-            // (which lack a physical VSync CVDisplayLink) never freeze after hide/reopen.
-            self.isPaused = true
-            self.enableSetNeedsDisplay = false
-            startDrawTimer()
-        } else {
-            self.isPaused = false
-            self.enableSetNeedsDisplay = false
         }
     }
 
@@ -250,47 +244,183 @@ final class MetalCompositorView: MTKView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func updateConfig(_ config: CompositorConfig) {
+        renderer?.config = config
+    }
+}
+
+/// Lightweight preview view for the control panel.
+/// Renders via CAMetalLayer on a background queue so `nextDrawable()` never stalls the main thread
+/// (or CGEventTap) during macOS Space swipe transitions, and skips work when on an inactive Space.
+final class PreviewMetalView: NSView {
+    private let metalLayer = CAMetalLayer()
+    private let renderer: MetalCompositorRenderer?
+    private let frameStore: FrameStore
+    private let renderQueue = DispatchQueue(label: "local.kosei.refractdisplay.preview", qos: .userInteractive)
+    private let renderLock = NSLock()
+    private var isRendering = false
+
+    private var config: CompositorConfig
+    private var drawTimer: Timer?
+    private var occlusionObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
+    private var needsStaticRedraw = true
+    private var lastHadFrames = false
+
+    init(frame: CGRect, device: MTLDevice, frameStore: FrameStore, config: CompositorConfig) {
+        self.frameStore = frameStore
+        self.config = config
+        self.renderer = MetalCompositorRenderer(device: device, frameStore: frameStore, config: config)
+        super.init(frame: frame)
+
+        wantsLayer = true
+        metalLayer.device = device
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.framebufferOnly = true
+        metalLayer.isOpaque = true
+        metalLayer.displaySyncEnabled = false
+        metalLayer.cornerRadius = 6
+        metalLayer.masksToBounds = true
+        layer = metalLayer
+
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.needsStaticRedraw = true
+            self?.scheduleRenderIfVisible()
+        }
+
+        startDrawTimer()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        metalLayer
+    }
+
+    override func layout() {
+        super.layout()
+        updateDrawableSize()
+        needsStaticRedraw = true
+        scheduleRenderIfVisible()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateDrawableSize()
+        needsStaticRedraw = true
+        scheduleRenderIfVisible()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if useTimerDrivenLoop {
-            needsStaticRedraw = true
-            startDrawTimer()
-            if window?.isVisible == true {
-                needsStaticRedraw = false
-                self.draw()
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            occlusionObserver = nil
+        }
+        if let win = window {
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                self?.needsStaticRedraw = true
+                self?.scheduleRenderIfVisible()
             }
+        }
+        updateDrawableSize()
+        needsStaticRedraw = true
+        scheduleRenderIfVisible()
+    }
+
+    func updateConfig(_ config: CompositorConfig) {
+        self.config = config
+        needsStaticRedraw = true
+        scheduleRenderIfVisible()
+    }
+
+    private func updateDrawableSize() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        metalLayer.contentsScale = scale
+        let w = max(1, round(bounds.width * scale))
+        let h = max(1, round(bounds.height * scale))
+        let newSize = CGSize(width: w, height: h)
+        if metalLayer.drawableSize != newSize {
+            metalLayer.drawableSize = newSize
         }
     }
 
     private func startDrawTimer() {
         guard drawTimer == nil else { return }
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            guard let self = self,
-                  let win = self.window,
-                  win.isVisible,
-                  !self.isHiddenOrHasHiddenAncestor,
-                  self.bounds.width > 1,
-                  self.bounds.height > 1 else {
-                return
-            }
-            let hasFrames = self.frameStore.hasFrames
-            if hasFrames || self.lastHadFrames || self.needsStaticRedraw {
-                self.lastHadFrames = hasFrames
-                self.needsStaticRedraw = false
-                self.draw()
-            }
+            self?.scheduleRenderIfVisible()
         }
-        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .default)
         drawTimer = timer
     }
 
-    func updateConfig(_ config: CompositorConfig) {
-        renderer?.config = config
-        if useTimerDrivenLoop {
-            needsStaticRedraw = true
-            if window?.isVisible == true && bounds.width > 1 && bounds.height > 1 {
-                needsStaticRedraw = false
-                self.draw()
+    private func scheduleRenderIfVisible() {
+        guard let win = window,
+              win.isVisible,
+              win.isOnActiveSpace,
+              win.occlusionState.contains(.visible),
+              !isHiddenOrHasHiddenAncestor,
+              bounds.width > 1,
+              bounds.height > 1 else {
+            return
+        }
+
+        let hasFrames = frameStore.hasFrames
+        guard hasFrames || lastHadFrames || needsStaticRedraw else { return }
+
+        renderLock.lock()
+        if isRendering {
+            renderLock.unlock()
+            return
+        }
+        isRendering = true
+        renderLock.unlock()
+
+        lastHadFrames = hasFrames
+        needsStaticRedraw = false
+
+        let drawableSize = metalLayer.drawableSize
+        guard drawableSize.width >= 1, drawableSize.height >= 1 else {
+            renderLock.lock()
+            isRendering = false
+            renderLock.unlock()
+            return
+        }
+        let backingScale = Float(metalLayer.contentsScale)
+        let currentConfig = config
+        let layerRef = metalLayer
+        let rendererRef = renderer
+
+        renderQueue.async { [weak self] in
+            defer {
+                if let self = self {
+                    self.renderLock.lock()
+                    self.isRendering = false
+                    self.renderLock.unlock()
+                }
+            }
+            autoreleasepool {
+                guard let drawable = layerRef.nextDrawable(),
+                      let rendererRef = rendererRef else {
+                    return
+                }
+                rendererRef.render(
+                    into: drawable,
+                    drawableSize: drawableSize,
+                    backingScale: backingScale,
+                    config: currentConfig
+                )
             }
         }
     }
@@ -298,5 +428,11 @@ final class MetalCompositorView: MTKView {
     deinit {
         drawTimer?.invalidate()
         drawTimer = nil
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
     }
 }

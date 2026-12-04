@@ -11,6 +11,9 @@ final class IsolationManager {
     private var runLoopSource: CFRunLoopSource?
     private var windowWatchTimer: Timer?
     private var workspaceObserver: NSObjectProtocol?
+    private let windowGuardQueue = DispatchQueue(label: "local.kosei.refractdisplay.windowguard", qos: .utility)
+    private let windowGuardLock = NSLock()
+    private var isRescuingWindows = false
 
     private var allowedDisplays: [(id: CGDirectDisplayID, rect: CGRect)] = []
     private var isolatedDisplayID: CGDirectDisplayID?
@@ -199,33 +202,51 @@ final class IsolationManager {
         guard isolatedRect.width > 0, isolatedRect.height > 0,
               primaryBounds.width > 0, primaryBounds.height > 0 else { return }
 
+        windowGuardLock.lock()
+        if isRescuingWindows {
+            windowGuardLock.unlock()
+            return
+        }
+        isRescuingWindows = true
+        windowGuardLock.unlock()
+
         let selfPID = ProcessInfo.processInfo.processIdentifier
+        let pids = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.processIdentifier != selfPID && !$0.isTerminated }
+            .map(\.processIdentifier)
 
-        for app in NSWorkspace.shared.runningApplications {
-            guard app.activationPolicy == .regular,
-                  app.processIdentifier != selfPID,
-                  !app.isTerminated else { continue }
+        windowGuardQueue.async { [weak self] in
+            defer {
+                if let self = self {
+                    self.windowGuardLock.lock()
+                    self.isRescuingWindows = false
+                    self.windowGuardLock.unlock()
+                }
+            }
+            guard let self = self else { return }
 
-            let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            var value: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
-            guard err == .success, let windows = value as? [AXUIElement] else { continue }
+            for pid in pids {
+                let axApp = AXUIElementCreateApplication(pid)
+                var value: CFTypeRef?
+                let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
+                guard err == .success, let windows = value as? [AXUIElement] else { continue }
 
-            for win in windows {
-                guard let pos = getAXPoint(win, attribute: kAXPositionAttribute as CFString),
-                      let size = getAXSize(win, attribute: kAXSizeAttribute as CFString),
-                      size.width > 20, size.height > 20 else { continue }
+                for win in windows {
+                    guard let pos = self.getAXPoint(win, attribute: kAXPositionAttribute as CFString),
+                          let size = self.getAXSize(win, attribute: kAXSizeAttribute as CFString),
+                          size.width > 20, size.height > 20 else { continue }
 
-                let winCenter = CGPoint(x: pos.x + size.width * 0.5, y: pos.y + size.height * 0.5)
-                if isolatedRect.contains(winCenter) {
-                    let targetW = min(size.width, primaryBounds.width - 40)
-                    let targetH = min(size.height, primaryBounds.height - 60)
-                    var newOrigin = CGPoint(
-                        x: primaryBounds.minX + max(20, (primaryBounds.width - targetW) * 0.5),
-                        y: primaryBounds.minY + max(40, (primaryBounds.height - targetH) * 0.5)
-                    )
-                    if let axPos = AXValueCreate(.cgPoint, &newOrigin) {
-                        AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, axPos)
+                    let winCenter = CGPoint(x: pos.x + size.width * 0.5, y: pos.y + size.height * 0.5)
+                    if isolatedRect.contains(winCenter) {
+                        let targetW = min(size.width, primaryBounds.width - 40)
+                        let targetH = min(size.height, primaryBounds.height - 60)
+                        var newOrigin = CGPoint(
+                            x: primaryBounds.minX + max(20, (primaryBounds.width - targetW) * 0.5),
+                            y: primaryBounds.minY + max(40, (primaryBounds.height - targetH) * 0.5)
+                        )
+                        if let axPos = AXValueCreate(.cgPoint, &newOrigin) {
+                            AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, axPos)
+                        }
                     }
                 }
             }
