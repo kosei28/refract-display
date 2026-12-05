@@ -27,6 +27,7 @@ final class OutputWindowController {
     }
 
     private func resolveAppKitFrame(for displayID: CGDirectDisplayID) -> (frame: NSRect, screen: NSScreen?)? {
+        guard CGDisplayIsActive(displayID) != 0 else { return nil }
         if let targetScreen = DisplayDetector.screen(for: displayID) {
             let f = targetScreen.frame
             if f.width > 0 && f.height > 0 {

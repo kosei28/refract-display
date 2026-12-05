@@ -46,7 +46,7 @@ final class AppController: ObservableObject {
     private let captureManager: ScreenCaptureManager
     private let outputController: OutputWindowController
 
-    private var reconfigDebounceWorkItem: DispatchWorkItem?
+    private var reconfigTask: Task<Void, Never>?
     private var resumeWorkItem: DispatchWorkItem?
     private var screenParamsObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -117,6 +117,7 @@ final class AppController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self,
                       self.isRunning,
+                      !self.isTransitioning,
                       !self.isSuspendedForSystemEvent else { return }
                 self.repositionOutputWindows()
             }
@@ -354,9 +355,11 @@ final class AppController: ObservableObject {
         guard !isTransitioning else { return }
         resumeWorkItem?.cancel()
         resumeWorkItem = nil
+        reconfigTask?.cancel()
+        reconfigTask = nil
+        isTransitioning = true
         isSuspendedForSystemEvent = false
         suspendedSettings = nil
-        isTransitioning = true
         errorMessage = nil
         refreshPhysicalDisplays()
 
@@ -413,6 +416,10 @@ final class AppController: ObservableObject {
                 isolationManager.start(warpToPrimary: true)
             }
 
+            // Discard any display-reconfiguration callbacks fired while we were creating displays.
+            reconfigTask?.cancel()
+            reconfigTask = nil
+
             onSessionStarted?()
         } catch {
             AppLogger.log("startSession failed: \(error.localizedDescription)")
@@ -451,8 +458,8 @@ final class AppController: ObservableObject {
     func stopSession() async {
         resumeWorkItem?.cancel()
         resumeWorkItem = nil
-        reconfigDebounceWorkItem?.cancel()
-        reconfigDebounceWorkItem = nil
+        reconfigTask?.cancel()
+        reconfigTask = nil
         isSuspendedForSystemEvent = false
         suspendedSettings = nil
         isRunning = false
@@ -470,8 +477,8 @@ final class AppController: ObservableObject {
     func stopSessionSynchronously() {
         resumeWorkItem?.cancel()
         resumeWorkItem = nil
-        reconfigDebounceWorkItem?.cancel()
-        reconfigDebounceWorkItem = nil
+        reconfigTask?.cancel()
+        reconfigTask = nil
         isSuspendedForSystemEvent = false
         suspendedSettings = nil
         isRunning = false
@@ -496,7 +503,11 @@ final class AppController: ObservableObject {
         }
         applyOutputWindowsAndIsolation(using: settings, refreshDisplays: false)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self = self, self.isRunning, let current = self.appliedSettings else { return }
+            guard let self = self,
+                  self.isRunning,
+                  !self.isTransitioning,
+                  !self.isSuspendedForSystemEvent,
+                  let current = self.appliedSettings else { return }
             self.applyOutputWindowsAndIsolation(using: current)
         }
     }
@@ -584,37 +595,70 @@ final class AppController: ObservableObject {
     }
 
     private func handleDisplayReconfiguration() {
-        guard !isSuspendedForSystemEvent, !isSystemAsleep, !isScreenAsleep, !isScreenLocked else { return }
-        reconfigDebounceWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self = self,
-                      !self.isSuspendedForSystemEvent,
-                      !self.isSystemAsleep,
-                      !self.isScreenAsleep,
-                      !self.isScreenLocked else { return }
-                self.refreshPhysicalDisplays()
-                if self.isRunning, var settings = self.appliedSettings {
-                    // Re-resolve target display by name if its CGDirectDisplayID changed on reconnect
-                    if let currentTarget = settings.targetDisplayID,
-                       !self.physicalDisplays.contains(where: { $0.displayID == currentTarget }),
-                       let savedName = self.preferredTargetDisplayName,
-                       let matched = self.physicalDisplays.first(where: { $0.name == savedName }) {
-                        settings.targetDisplayID = matched.displayID
-                        self.appliedSettings = settings
-                        self.selectedTargetDisplayID = matched.displayID
-                    }
-                    let currentPhys = Set(self.physicalDisplays.map { $0.displayID })
-                    if currentPhys != self.lastArrangedPhysicalIDs {
-                        self.rearrangeAndApplyOutput(using: settings, refreshDisplays: false)
-                    } else {
-                        self.applyOutputWindowsAndIsolation(using: settings, refreshDisplays: false)
-                    }
+        guard !isTransitioning, !isSuspendedForSystemEvent, !isSystemAsleep, !isScreenAsleep, !isScreenLocked else { return }
+        reconfigTask?.cancel()
+        reconfigTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled,
+                  let self = self,
+                  !self.isTransitioning,
+                  !self.isSuspendedForSystemEvent,
+                  !self.isSystemAsleep,
+                  !self.isScreenAsleep,
+                  !self.isScreenLocked else { return }
+
+            // Clamshell transitions (lid close/open) or display hotplugs can cause macOS to
+            // auto-mirror the external display with a virtual display. Break virtual-involved
+            // mirroring FIRST so the physical display reappears in activeDisplayIDs().
+            var didUnmirror = false
+            if self.isRunning && self.virtualDisplayManager.hasUnwantedVirtualMirroring() {
+                AppLogger.log("Detected unintended virtual display mirroring after reconfiguration; unmirroring")
+                if (try? self.virtualDisplayManager.disableVirtualMirroring()) == true {
+                    didUnmirror = true
+                    try? await Task.sleep(nanoseconds: 300_000_000)
                 }
             }
+
+            guard !Task.isCancelled, !self.isTransitioning, !self.isSuspendedForSystemEvent else { return }
+            self.refreshPhysicalDisplays()
+
+            guard self.isRunning, var settings = self.appliedSettings else { return }
+
+            // Re-resolve target display by name if its CGDirectDisplayID changed on reconnect
+            if let currentTarget = settings.targetDisplayID,
+               !self.physicalDisplays.contains(where: { $0.displayID == currentTarget }),
+               let savedName = self.preferredTargetDisplayName,
+               let matched = self.physicalDisplays.first(where: { $0.name == savedName }) {
+                settings.targetDisplayID = matched.displayID
+                self.appliedSettings = settings
+                self.selectedTargetDisplayID = matched.displayID
+            }
+
+            let currentPhys = Set(self.physicalDisplays.map { $0.displayID })
+            let physChanged = (currentPhys != self.lastArrangedPhysicalIDs)
+
+            if didUnmirror {
+                // Re-arrange and restart SCStreams in case macOS interrupted virtual surfaces during mirroring
+                self.lastArrangedPhysicalIDs = currentPhys
+                try? self.virtualDisplayManager.arrangeDisplays(preset: settings.preset, targetDisplayID: settings.targetDisplayID)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, self.isRunning, !self.isSuspendedForSystemEvent else { return }
+                let ids = self.virtualDisplayManager.orderedVirtualDisplayIDs
+                if ids.count == settings.preset.screens.count {
+                    try? await self.captureManager.startCapturing(
+                        displayIDs: ids,
+                        preset: settings.preset,
+                        hiDPI: settings.useHiDPI,
+                        fps: 60
+                    )
+                }
+                self.applyOutputWindowsAndIsolation(using: settings, refreshDisplays: false)
+            } else if physChanged {
+                self.rearrangeAndApplyOutput(using: settings, refreshDisplays: false)
+            } else {
+                self.applyOutputWindowsAndIsolation(using: settings, refreshDisplays: false)
+            }
         }
-        reconfigDebounceWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
     }
 
     // MARK: - Sleep / Wake & Screen Lock / Unlock Lifecycle
@@ -645,6 +689,9 @@ final class AppController: ObservableObject {
             }),
             (NSWorkspace.didWakeNotification, { [weak self] in
                 self?.isSystemAsleep = false
+                if DisplayDetector.activeDisplayIDs().contains(where: { CGDisplayIsAsleep($0) == 0 }) {
+                    self?.isScreenAsleep = false
+                }
                 self?.scheduleResumeIfReady(reason: "didWake")
             }),
             (NSWorkspace.screensDidWakeNotification, { [weak self] in
@@ -694,8 +741,8 @@ final class AppController: ObservableObject {
     private func suspendSessionForSystemEvent(reason: String) {
         resumeWorkItem?.cancel()
         resumeWorkItem = nil
-        reconfigDebounceWorkItem?.cancel()
-        reconfigDebounceWorkItem = nil
+        reconfigTask?.cancel()
+        reconfigTask = nil
 
         guard isRunning, !isSuspendedForSystemEvent else { return }
         AppLogger.log("Suspending session for system event: \(reason)")

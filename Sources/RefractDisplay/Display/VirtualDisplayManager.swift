@@ -132,6 +132,23 @@ final class VirtualDisplayManager {
         return orderedVirtualDisplayIDs
     }
 
+    /// Returns true if any online display is currently mirrored to/from one of our virtual displays
+    /// (e.g. macOS auto-mirroring triggered when closing the MacBook lid into clamshell mode).
+    func hasUnwantedVirtualMirroring() -> Bool {
+        let virtualIDs = allVirtualDisplayIDs
+        guard !virtualIDs.isEmpty else { return false }
+        return DisplayDetector.onlineDisplayIDs().contains { id in
+            let master = CGDisplayMirrorsDisplay(id)
+            guard master != kCGNullDirectDisplay else { return false }
+            return virtualIDs.contains(id) || virtualIDs.contains(master)
+        }
+    }
+
+    @discardableResult
+    func disableVirtualMirroring() throws -> Bool {
+        try disableVirtualMirroring(virtualIDs: allVirtualDisplayIDs)
+    }
+
     private func disableVirtualMirroring(virtualIDs: Set<CGDirectDisplayID>) throws -> Bool {
         let onlineIDs = DisplayDetector.onlineDisplayIDs()
         let unwantedMirrors = onlineIDs.filter { id in
