@@ -15,7 +15,7 @@ private struct QuadVertex {
     var texCoord: SIMD2<Float>
 }
 
-private struct Lanczos1DUniforms {
+private struct Scale1DUniforms {
     var dstLengthPx: Float
     var pad: Float = 0
 }
@@ -50,17 +50,21 @@ vertex VertexOut quad_vertex(const device VertexIn *vertices [[buffer(0)]],
     return out;
 }
 
-struct Lanczos1DUniforms {
+struct Scale1DUniforms {
     float dstLengthPx;
     float pad;
 };
 
-static inline float lanczos2(float x) {
+// Fast sin()-free Catmull-Rom cubic kernel (support [-2, 2], crisp negative lobe matching Lanczos-2)
+static inline float catmullRom(float x) {
     float ax = fabs(x);
-    if (ax < 1e-4f) return 1.0f;
-    if (ax >= 2.0f) return 0.0f;
-    float px = M_PI_F * ax;
-    return (sin(px) / px) * (sin(px * 0.5f) / (px * 0.5f));
+    if (ax < 1.0f) {
+        return ((1.5f * ax - 2.5f) * ax) * ax + 1.0f;
+    }
+    if (ax < 2.0f) {
+        return (((-0.5f * ax + 2.5f) * ax) - 4.0f) * ax + 2.0f;
+    }
+    return 0.0f;
 }
 
 fragment float4 quad_fragment_simple(VertexOut in [[stage_in]],
@@ -69,10 +73,10 @@ fragment float4 quad_fragment_simple(VertexOut in [[stage_in]],
     return tex.sample(s, in.texCoord);
 }
 
-// Pass 1: 1D Horizontal exact-texel Lanczos-2 (blur=0.80) + anti-ringing (zero local arrays / zero GPU spill)
-fragment float4 lanczos_horiz_fragment(VertexOut in [[stage_in]],
-                                       texture2d<float> tex [[texture(0)]],
-                                       constant Lanczos1DUniforms &u [[buffer(0)]]) {
+// Pass 1: 1D Horizontal exact-texel Catmull-Rom (blur=0.80) + anti-ringing
+fragment float4 scale_horiz_fragment(VertexOut in [[stage_in]],
+                                     texture2d<float> tex [[texture(0)]],
+                                     constant Scale1DUniforms &u [[buffer(0)]]) {
     float srcW = float(tex.get_width());
     float dstW = max(u.dstLengthPx, 1.0f);
     float ratio = srcW / dstW;
@@ -94,7 +98,7 @@ fragment float4 lanczos_horiz_fragment(VertexOut in [[stage_in]],
 
     for (int x = minX; x <= maxX; ++x) {
         float d = (float(x) - srcX) * invW;
-        float w = lanczos2(d);
+        float w = catmullRom(d);
         float3 c = tex.read(uint2(uint(x), py)).rgb;
         sumColor += c * w;
         sumWeight += w;
@@ -112,10 +116,10 @@ fragment float4 lanczos_horiz_fragment(VertexOut in [[stage_in]],
     return float4(saturate(filtered), 1.0f);
 }
 
-// Pass 2: 1D Vertical exact-texel Lanczos-2 (blur=0.80) + anti-ringing (zero local arrays / zero GPU spill)
-fragment float4 lanczos_vert_fragment(VertexOut in [[stage_in]],
-                                      texture2d<float> tex [[texture(0)]],
-                                      constant Lanczos1DUniforms &u [[buffer(0)]]) {
+// Pass 2: 1D Vertical exact-texel Catmull-Rom (blur=0.80) + anti-ringing into cached dstW x dstH texture
+fragment float4 scale_vert_fragment(VertexOut in [[stage_in]],
+                                    texture2d<float> tex [[texture(0)]],
+                                    constant Scale1DUniforms &u [[buffer(0)]]) {
     float srcH = float(tex.get_height());
     float dstH = max(u.dstLengthPx, 1.0f);
     float ratio = srcH / dstH;
@@ -127,7 +131,7 @@ fragment float4 lanczos_vert_fragment(VertexOut in [[stage_in]],
     float srcY = in.texCoord.y * srcH - 0.5f;
     int minY = max(0, int(ceil(srcY - halfSpan)));
     int maxY = min(int(tex.get_height()) - 1, int(floor(srcY + halfSpan)));
-    uint px = min(uint(floor(in.texCoord.x * float(tex.get_width()))), tex.get_width() - 1);
+    uint px = min(uint(in.position.x), tex.get_width() - 1);
 
     float3 sumColor = float3(0.0f);
     float sumWeight = 0.0f;
@@ -137,7 +141,7 @@ fragment float4 lanczos_vert_fragment(VertexOut in [[stage_in]],
 
     for (int y = minY; y <= maxY; ++y) {
         float d = (float(y) - srcY) * invH;
-        float w = lanczos2(d);
+        float w = catmullRom(d);
         float3 c = tex.read(uint2(px, uint(y))).rgb;
         sumColor += c * w;
         sumWeight += w;
@@ -171,10 +175,13 @@ fragment float4 placeholder_fragment(VertexOut in [[stage_in]],
 }
 """
 
-private struct HorizCacheEntry {
-    let texture: MTLTexture
-    let width: Int
-    let height: Int
+private struct SlotScaleCache {
+    let horizTex: MTLTexture
+    let scaledTex: MTLTexture
+    let srcW: Int
+    let srcH: Int
+    let dstW: Int
+    let dstH: Int
     var lastFrameID: UInt64
 }
 
@@ -182,12 +189,12 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let simpleTexturePipeline: MTLRenderPipelineState
-    private let lanczosHorizPipeline: MTLRenderPipelineState
-    private let lanczosVertPipeline: MTLRenderPipelineState
+    private let scaleHorizPipeline: MTLRenderPipelineState
+    private let scaleVertPipeline: MTLRenderPipelineState
     private let placeholderPipeline: MTLRenderPipelineState
     private let frameStore: FrameStore
     private let useHighQualityScaling: Bool
-    private var horizCache: [Int: HorizCacheEntry] = [:]
+    private var scaleCache: [Int: SlotScaleCache] = [:]
 
     var config: CompositorConfig
 
@@ -208,8 +215,8 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
             let library = try device.makeLibrary(source: kMetalShaderSource, options: nil)
             guard let vFunc = library.makeFunction(name: "quad_vertex"),
                   let simpleFunc = library.makeFunction(name: "quad_fragment_simple"),
-                  let horizFunc = library.makeFunction(name: "lanczos_horiz_fragment"),
-                  let vertFunc = library.makeFunction(name: "lanczos_vert_fragment"),
+                  let horizFunc = library.makeFunction(name: "scale_horiz_fragment"),
+                  let vertFunc = library.makeFunction(name: "scale_vert_fragment"),
                   let pFunc = library.makeFunction(name: "placeholder_fragment") else {
                 return nil
             }
@@ -223,8 +230,8 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
             }
 
             self.simpleTexturePipeline = try makePipeline(simpleFunc)
-            self.lanczosHorizPipeline = try makePipeline(horizFunc)
-            self.lanczosVertPipeline = try makePipeline(vertFunc)
+            self.scaleHorizPipeline = try makePipeline(horizFunc)
+            self.scaleVertPipeline = try makePipeline(vertFunc)
             self.placeholderPipeline = try makePipeline(pFunc)
         } catch {
             AppLogger.log("Metal pipeline error: \(error.localizedDescription)")
@@ -242,21 +249,37 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
         render(into: drawable, drawableSize: view.drawableSize, backingScale: backingScale, config: config)
     }
 
-    private func obtainHorizTexture(slotIndex: Int, width: Int, height: Int) -> HorizCacheEntry? {
-        if let existing = horizCache[slotIndex], existing.width == width, existing.height == height {
+    private func obtainScaleCache(slotIndex: Int, srcW: Int, srcH: Int, dstW: Int, dstH: Int) -> SlotScaleCache? {
+        if let existing = scaleCache[slotIndex],
+           existing.srcW == srcW, existing.srcH == srcH,
+           existing.dstW == dstW, existing.dstH == dstH {
             return existing
         }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: width,
-            height: height,
-            mipmapped: false
+        func makePrivateTexture(w: Int, h: Int) -> MTLTexture? {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: w,
+                height: h,
+                mipmapped: false
+            )
+            desc.storageMode = .private
+            desc.usage = [.renderTarget, .shaderRead]
+            return device.makeTexture(descriptor: desc)
+        }
+        guard let hTex = makePrivateTexture(w: dstW, h: srcH),
+              let sTex = makePrivateTexture(w: dstW, h: dstH) else {
+            return nil
+        }
+        let entry = SlotScaleCache(
+            horizTex: hTex,
+            scaledTex: sTex,
+            srcW: srcW,
+            srcH: srcH,
+            dstW: dstW,
+            dstH: dstH,
+            lastFrameID: 0
         )
-        desc.storageMode = .private
-        desc.usage = [.renderTarget, .shaderRead]
-        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
-        let entry = HorizCacheEntry(texture: tex, width: width, height: height, lastFrameID: 0)
-        horizCache[slotIndex] = entry
+        scaleCache[slotIndex] = entry
         return entry
     }
 
@@ -273,15 +296,11 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
         let specs = config.preset.screens
         let frames = frameStore.snapshot()
 
-        // Precompute integer-snapped slot geometry for all screens
         struct PreparedSlot {
-            let index: Int
             let slotW: Float
             let slotH: Float
             let vertices: [QuadVertex]
-            let frame: CapturedFrame?
-            let useLanczos: Bool
-            var horizTex: MTLTexture?
+            let texture: MTLTexture?
         }
 
         var prepared: [PreparedSlot] = []
@@ -334,8 +353,7 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
                 ]
 
                 let frame = index < frames.count ? frames[index] : nil
-                var useLanczos = false
-                var horizTex: MTLTexture?
+                var displayTex: MTLTexture? = frame?.texture
 
                 if useHighQualityScaling, let frame = frame {
                     let srcW = frame.texture.width
@@ -344,48 +362,60 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
                     let dstH = max(1, Int(slotH))
                     let isOneToOne = (abs(srcW - dstW) <= 1 && abs(srcH - dstH) <= 1)
 
-                    if !isOneToOne, var entry = obtainHorizTexture(slotIndex: index, width: dstW, height: srcH) {
-                        useLanczos = true
-                        horizTex = entry.texture
-                        // Run Pass 1 (horizontal Lanczos-2) only when this screen received a new frame
+                    if !isOneToOne,
+                       var entry = obtainScaleCache(slotIndex: index, srcW: srcW, srcH: srcH, dstW: dstW, dstH: dstH) {
+                        // Run both horizontal & vertical Catmull-Rom passes ONLY when this screen's frame changed
                         if entry.lastFrameID != frame.frameID {
                             let hPass = MTLRenderPassDescriptor()
-                            hPass.colorAttachments[0].texture = entry.texture
+                            hPass.colorAttachments[0].texture = entry.horizTex
                             hPass.colorAttachments[0].loadAction = .dontCare
                             hPass.colorAttachments[0].storeAction = .store
                             if let hEnc = commandBuffer.makeRenderCommandEncoder(descriptor: hPass) {
-                                var hUni = Lanczos1DUniforms(dstLengthPx: slotW)
-                                hEnc.setRenderPipelineState(lanczosHorizPipeline)
+                                var hUni = Scale1DUniforms(dstLengthPx: slotW)
+                                hEnc.setRenderPipelineState(scaleHorizPipeline)
                                 hEnc.setVertexBytes(fullQuad, length: MemoryLayout<QuadVertex>.stride * fullQuad.count, index: 0)
                                 hEnc.setFragmentTexture(frame.texture, index: 0)
-                                hEnc.setFragmentBytes(&hUni, length: MemoryLayout<Lanczos1DUniforms>.stride, index: 0)
+                                hEnc.setFragmentBytes(&hUni, length: MemoryLayout<Scale1DUniforms>.stride, index: 0)
                                 hEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                                 hEnc.endEncoding()
-                                entry.lastFrameID = frame.frameID
-                                horizCache[index] = entry
                             }
+
+                            let vPass = MTLRenderPassDescriptor()
+                            vPass.colorAttachments[0].texture = entry.scaledTex
+                            vPass.colorAttachments[0].loadAction = .dontCare
+                            vPass.colorAttachments[0].storeAction = .store
+                            if let vEnc = commandBuffer.makeRenderCommandEncoder(descriptor: vPass) {
+                                var vUni = Scale1DUniforms(dstLengthPx: slotH)
+                                vEnc.setRenderPipelineState(scaleVertPipeline)
+                                vEnc.setVertexBytes(fullQuad, length: MemoryLayout<QuadVertex>.stride * fullQuad.count, index: 0)
+                                vEnc.setFragmentTexture(entry.horizTex, index: 0)
+                                vEnc.setFragmentBytes(&vUni, length: MemoryLayout<Scale1DUniforms>.stride, index: 0)
+                                vEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                                vEnc.endEncoding()
+                            }
+
+                            entry.lastFrameID = frame.frameID
+                            scaleCache[index] = entry
                         }
+                        displayTex = entry.scaledTex
                     }
                 }
 
                 prepared.append(PreparedSlot(
-                    index: index,
                     slotW: slotW,
                     slotH: slotH,
                     vertices: vertices,
-                    frame: frame,
-                    useLanczos: useLanczos,
-                    horizTex: horizTex
+                    texture: displayTex
                 ))
             }
         }
 
         // Drop stale cache entries if preset shrank
-        if horizCache.count > specs.count {
-            horizCache = horizCache.filter { $0.key < specs.count }
+        if scaleCache.count > specs.count {
+            scaleCache = scaleCache.filter { $0.key < specs.count }
         }
 
-        // Pass 2: Composite all screens into the final drawable
+        // Final composite pass: 1-tap exact copy of each cached/1:1 screen onto the output drawable
         let passDesc = MTLRenderPassDescriptor()
         passDesc.colorAttachments[0].texture = drawable.texture
         passDesc.colorAttachments[0].loadAction = .clear
@@ -397,17 +427,10 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
         }
 
         for slot in prepared {
-            if slot.useLanczos, let hTex = slot.horizTex {
-                var vUni = Lanczos1DUniforms(dstLengthPx: slot.slotH)
-                encoder.setRenderPipelineState(lanczosVertPipeline)
-                encoder.setVertexBytes(slot.vertices, length: MemoryLayout<QuadVertex>.stride * slot.vertices.count, index: 0)
-                encoder.setFragmentTexture(hTex, index: 0)
-                encoder.setFragmentBytes(&vUni, length: MemoryLayout<Lanczos1DUniforms>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            } else if let frame = slot.frame {
+            if let tex = slot.texture {
                 encoder.setRenderPipelineState(simpleTexturePipeline)
                 encoder.setVertexBytes(slot.vertices, length: MemoryLayout<QuadVertex>.stride * slot.vertices.count, index: 0)
-                encoder.setFragmentTexture(frame.texture, index: 0)
+                encoder.setFragmentTexture(tex, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             } else {
                 var uniforms = PlaceholderUniforms(

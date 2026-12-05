@@ -213,7 +213,8 @@ final class ScreenCaptureManager {
             config.width = Int(spec.width) * scale
             config.height = Int(spec.height) * scale
             config.captureResolution = hiDPI ? .best : .nominal
-            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, fps)))
+            // Use 2x target fps ceiling so 60Hz VSync delivery jitter never causes SCStream to drop frames
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(30, fps * 2)))
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.showsCursor = true
             config.queueDepth = 3
