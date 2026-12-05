@@ -9,6 +9,7 @@ struct CapturedFrame {
     /// Kept alive so the underlying IOSurface-backed MTLTexture remains valid.
     let cvTexture: CVMetalTexture
     let texture: MTLTexture
+    let frameID: UInt64
 }
 
 final class FrameStore {
@@ -16,6 +17,7 @@ final class FrameStore {
     private let lock = NSLock()
     private var frames: [CapturedFrame?] = []
     private var _hasFrames: Bool = false
+    private var nextFrameID: UInt64 = 1
 
     var hasFrames: Bool {
         lock.lock()
@@ -64,14 +66,15 @@ final class FrameStore {
             return
         }
 
-        let captured = CapturedFrame(
-            cvTexture: cvTex,
-            texture: mtlTex
-        )
-
         lock.lock()
         if slotIndex >= 0 && slotIndex < frames.count {
-            frames[slotIndex] = captured
+            let fid = nextFrameID
+            nextFrameID &+= 1
+            frames[slotIndex] = CapturedFrame(
+                cvTexture: cvTex,
+                texture: mtlTex,
+                frameID: fid
+            )
             _hasFrames = true
         }
         lock.unlock()
@@ -209,6 +212,7 @@ final class ScreenCaptureManager {
             let config = SCStreamConfiguration()
             config.width = Int(spec.width) * scale
             config.height = Int(spec.height) * scale
+            config.captureResolution = hiDPI ? .best : .nominal
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, fps)))
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.showsCursor = true
