@@ -5,10 +5,15 @@ import ApplicationServices
 
 /// Enforces cursor confinement outside the isolated output display, emergency stop hotkey (Ctrl+Opt+Cmd+Esc),
 /// automatic rescue of stray windows on the isolated physical display, and optional CGDisplayCapture.
-/// All methods and callbacks execute on the main thread (CGEventTap runs on CFRunLoopGetMain).
+/// The CGEventTap runs on its own dedicated .userInteractive thread so main-thread AppKit/UI/Metal work
+/// can never stall mouse input.
 final class IsolationManager {
+    private let stateLock = NSLock()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var tapRunLoop: CFRunLoop?
+    private var tapThread: Thread?
+
     private var windowWatchTimer: Timer?
     private var workspaceObserver: NSObjectProtocol?
     private let windowGuardQueue = DispatchQueue(label: "local.kosei.refractdisplay.windowguard", qos: .utility)
@@ -49,10 +54,12 @@ final class IsolationManager {
         isolationAnchorCorner: CGPoint,
         primaryDisplayID: CGDirectDisplayID
     ) {
+        stateLock.lock()
         self.allowedDisplays = allowedDisplays
         self.isolatedDisplayID = isolatedDisplayID
         self.isolationAnchorCorner = isolationAnchorCorner
         self.primaryDisplayID = primaryDisplayID
+        stateLock.unlock()
     }
 
     func start(warpToPrimary: Bool = true) {
@@ -65,6 +72,7 @@ final class IsolationManager {
     }
 
     func stopAll() {
+        stateLock.lock()
         isSoftClamping = false
         lastSafePos = nil
         lastRawLoc = nil
@@ -72,95 +80,141 @@ final class IsolationManager {
         lastWarpTime = 0
         skipNextRawDelta = false
         pendingSync = nil
+        stateLock.unlock()
         stopWindowGuard()
         stopEventTap()
         releaseCapturedDisplay()
     }
 
-    // MARK: - Event Tap
+    // MARK: - Event Tap (Dedicated .userInteractive Thread)
 
     private func startEventTap() -> Bool {
-        if eventTap != nil { return true }
+        stateLock.lock()
+        let alreadyRunning = (eventTap != nil)
+        stateLock.unlock()
+        if alreadyRunning { return true }
+
         guard Self.hasAccessibilityPermission(prompt: false) else {
             AppLogger.log("IsolationManager: startEventTap skipped (no Accessibility permission)")
             return false
         }
 
-        let mask: CGEventMask =
-            (1 << CGEventType.mouseMoved.rawValue) |
-            (1 << CGEventType.leftMouseDragged.rawValue) |
-            (1 << CGEventType.rightMouseDragged.rawValue) |
-            (1 << CGEventType.otherMouseDragged.rawValue) |
-            (1 << CGEventType.leftMouseDown.rawValue) |
-            (1 << CGEventType.leftMouseUp.rawValue) |
-            (1 << CGEventType.rightMouseDown.rawValue) |
-            (1 << CGEventType.rightMouseUp.rawValue) |
-            (1 << CGEventType.keyDown.rawValue)
+        let readySem = DispatchSemaphore(value: 0)
+        var started = false
 
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
-        let callback: CGEventTapCallBack = { proxy, type, event, refcon -> Unmanaged<CGEvent>? in
-            guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
-            let manager = Unmanaged<IsolationManager>.fromOpaque(refcon).takeUnretainedValue()
-            return manager.handleEvent(proxy: proxy, type: type, event: event)
-        }
+        let thread = Thread { [weak self] in
+            guard let self = self else {
+                readySem.signal()
+                return
+            }
+            let mask: CGEventMask =
+                (1 << CGEventType.mouseMoved.rawValue) |
+                (1 << CGEventType.leftMouseDragged.rawValue) |
+                (1 << CGEventType.rightMouseDragged.rawValue) |
+                (1 << CGEventType.otherMouseDragged.rawValue) |
+                (1 << CGEventType.leftMouseDown.rawValue) |
+                (1 << CGEventType.leftMouseUp.rawValue) |
+                (1 << CGEventType.rightMouseDown.rawValue) |
+                (1 << CGEventType.rightMouseUp.rawValue) |
+                (1 << CGEventType.keyDown.rawValue)
 
-        // Prefer .cghidEventTap (lowest HID layer before WindowServer), fallback to .cgSessionEventTap
-        var tapLocationName = "cghidEventTap"
-        var createdTap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: callback,
-            userInfo: userInfo
-        )
-        if createdTap == nil {
-            tapLocationName = "cgSessionEventTap"
-            createdTap = CGEvent.tapCreate(
-                tap: .cgSessionEventTap,
+            let userInfo = Unmanaged.passUnretained(self).toOpaque()
+            let callback: CGEventTapCallBack = { proxy, type, event, refcon -> Unmanaged<CGEvent>? in
+                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
+                let manager = Unmanaged<IsolationManager>.fromOpaque(refcon).takeUnretainedValue()
+                return manager.handleEvent(proxy: proxy, type: type, event: event)
+            }
+
+            // Prefer .cghidEventTap (lowest HID layer before WindowServer), fallback to .cgSessionEventTap
+            var tapLocationName = "cghidEventTap"
+            var createdTap = CGEvent.tapCreate(
+                tap: .cghidEventTap,
                 place: .headInsertEventTap,
                 options: .defaultTap,
                 eventsOfInterest: mask,
                 callback: callback,
                 userInfo: userInfo
             )
-        }
-        guard let tap = createdTap else {
-            AppLogger.log("IsolationManager: CGEvent.tapCreate failed")
-            return false
-        }
+            if createdTap == nil {
+                tapLocationName = "cgSessionEventTap"
+                createdTap = CGEvent.tapCreate(
+                    tap: .cgSessionEventTap,
+                    place: .headInsertEventTap,
+                    options: .defaultTap,
+                    eventsOfInterest: mask,
+                    callback: callback,
+                    userInfo: userInfo
+                )
+            }
+            guard let tap = createdTap else {
+                AppLogger.log("IsolationManager: CGEvent.tapCreate failed")
+                readySem.signal()
+                return
+            }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            let rl = CFRunLoopGetCurrent()
+            CFRunLoopAddSource(rl, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
 
-        self.eventTap = tap
-        self.runLoopSource = source
-        AppLogger.log("IsolationManager: eventTap started (\(tapLocationName))")
-        return true
+            self.stateLock.lock()
+            self.eventTap = tap
+            self.runLoopSource = source
+            self.tapRunLoop = rl
+            self.stateLock.unlock()
+
+            started = true
+            AppLogger.log("IsolationManager: eventTap started on dedicated thread (\(tapLocationName))")
+            readySem.signal()
+
+            CFRunLoopRun()
+
+            // Clean up on the tap's own thread after CFRunLoopStop
+            CFRunLoopRemoveSource(rl, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        thread.name = "local.kosei.refractdisplay.eventtap"
+        thread.qualityOfService = .userInteractive
+        tapThread = thread
+        thread.start()
+
+        _ = readySem.wait(timeout: .now() + 1.0)
+        return started
     }
 
     private func stopEventTap() {
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            runLoopSource = nil
-        }
-        if let tap = eventTap {
+        stateLock.lock()
+        let tap = eventTap
+        let rl = tapRunLoop
+        eventTap = nil
+        runLoopSource = nil
+        tapRunLoop = nil
+        stateLock.unlock()
+
+        if let tap = tap {
             CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-            eventTap = nil
         }
+        if let rl = rl {
+            CFRunLoopStop(rl)
+        }
+        tapThread = nil
     }
 
     private func warpCursorIntoPrimaryDisplay() {
-        if primaryDisplayID != kCGNullDirectDisplay {
-            let b = CGDisplayBounds(primaryDisplayID)
+        stateLock.lock()
+        let pID = primaryDisplayID
+        let allowed = allowedDisplays
+        stateLock.unlock()
+
+        if pID != kCGNullDirectDisplay {
+            let b = CGDisplayBounds(pID)
             if b.width > 0 && b.height > 0 {
-                CGDisplayMoveCursorToPoint(primaryDisplayID, CGPoint(x: b.width * 0.5, y: b.height * 0.5))
+                CGDisplayMoveCursorToPoint(pID, CGPoint(x: b.width * 0.5, y: b.height * 0.5))
                 return
             }
         }
-        if let first = allowedDisplays.first {
+        if let first = allowed.first {
             CGDisplayMoveCursorToPoint(first.id, CGPoint(x: first.rect.width * 0.5, y: first.rect.height * 0.5))
         }
     }
@@ -193,12 +247,17 @@ final class IsolationManager {
     }
 
     private func rescueStrayWindows() {
+        stateLock.lock()
+        let isolatedID = isolatedDisplayID
+        let primaryID = primaryDisplayID
+        stateLock.unlock()
+
         guard Self.hasAccessibilityPermission(prompt: false),
-              let isolatedID = isolatedDisplayID,
-              primaryDisplayID != kCGNullDirectDisplay else { return }
+              let isolatedID = isolatedID,
+              primaryID != kCGNullDirectDisplay else { return }
 
         let isolatedRect = CGDisplayBounds(isolatedID)
-        let primaryBounds = CGDisplayBounds(primaryDisplayID)
+        let primaryBounds = CGDisplayBounds(primaryID)
         guard isolatedRect.width > 0, isolatedRect.height > 0,
               primaryBounds.width > 0, primaryBounds.height > 0 else { return }
 
@@ -282,7 +341,10 @@ final class IsolationManager {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            stateLock.lock()
+            let tap = eventTap
+            stateLock.unlock()
+            if let tap = tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
@@ -301,12 +363,22 @@ final class IsolationManager {
             return Unmanaged.passUnretained(event)
         }
 
-        guard isolatedDisplayID != nil, !allowedDisplays.isEmpty else {
+        stateLock.lock()
+        let isolated = isolatedDisplayID
+        let allowed = allowedDisplays
+        let anchorCorner = isolationAnchorCorner
+        let prevSafe = lastSafePos
+        let prevRawLoc = lastRawLoc
+        let wasSoftClamping = isSoftClamping
+        let skipDelta = skipNextRawDelta
+        stateLock.unlock()
+
+        guard isolated != nil, !allowed.isEmpty else {
             return Unmanaged.passUnretained(event)
         }
 
         let loc = event.location
-        let isInsideAllowed = allowedDisplays.contains { entry in
+        let isInsideAllowed = allowed.contains { entry in
             let rect = entry.rect
             return loc.x >= rect.minX && loc.x <= rect.maxX &&
                    loc.y >= rect.minY && loc.y <= rect.maxY
@@ -320,29 +392,30 @@ final class IsolationManager {
         )
 
         if isInsideAllowed {
+            stateLock.lock()
             lastSafePos = loc
             lastRawLoc = loc
             isSoftClamping = false
             skipNextRawDelta = false
+            stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
 
-        let anchorCorner = isolationAnchorCorner
         var nextPos: CGPoint
         var isMovingAwayFromCorner = false
 
-        if !isSoftClamping {
+        if !wasSoftClamping {
             // First frame crossing out of allowed workspace: land cleanly on the boundary corner/edge.
-            nextPos = clampPoint(loc, toNearestDisplayIn: allowedDisplays)
+            nextPos = clampPoint(loc, toNearestDisplayIn: allowed)
             if loc.x < anchorCorner.x + 2.0 && loc.y < anchorCorner.y {
                 nextPos.x = max(nextPos.x, anchorCorner.x + 2.0)
                 nextPos.y = max(nextPos.y, anchorCorner.y + 2.0)
             }
         } else {
-            let basePos = lastSafePos ?? clampPoint(loc, toNearestDisplayIn: allowedDisplays)
+            let basePos = prevSafe ?? clampPoint(loc, toNearestDisplayIn: allowed)
             nextPos = basePos
 
-            if isMotionEvent, !skipNextRawDelta, let prevRaw = lastRawLoc {
+            if isMotionEvent, !skipDelta, let prevRaw = prevRawLoc {
                 let rawDX = loc.x - prevRaw.x
                 let rawDY = loc.y - prevRaw.y
                 let hwDX = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
@@ -361,7 +434,7 @@ final class IsolationManager {
                 }
 
                 let candidate = CGPoint(x: basePos.x + dx, y: basePos.y + dy)
-                nextPos = clampPoint(candidate, toNearestDisplayIn: allowedDisplays)
+                nextPos = clampPoint(candidate, toNearestDisplayIn: allowed)
 
                 if nextPos.x <= anchorCorner.x + 1.0 && nextPos.y <= anchorCorner.y + 1.0 && (dx < 0 || dy < 0) {
                     nextPos.x = max(nextPos.x, anchorCorner.x + 2.0)
@@ -374,12 +447,14 @@ final class IsolationManager {
             }
         }
 
+        stateLock.lock()
         lastSafePos = nextPos
         if isMotionEvent {
             lastRawLoc = loc
             skipNextRawDelta = false
         }
         isSoftClamping = true
+        stateLock.unlock()
 
         if isMotionEvent {
             // Suppress post-warp micro-rebound only when pinning at the corner;
@@ -393,28 +468,38 @@ final class IsolationManager {
     }
 
     private func scheduleSoftSync(to point: CGPoint, suppressNextDelta: Bool) {
+        stateLock.lock()
         let alreadyQueued = (pendingSync != nil)
         pendingSync = (point, suppressNextDelta)
+        stateLock.unlock()
 
         if !alreadyQueued {
             DispatchQueue.main.async { [weak self] in
-                guard let self = self,
-                      self.eventTap != nil,
-                      let pending = self.pendingSync else { return }
+                guard let self = self else { return }
+                self.stateLock.lock()
+                let isActive = (self.eventTap != nil)
+                let pending = self.pendingSync
                 self.pendingSync = nil
+                let prevWarped = self.lastWarpedPos
+                let prevTime = self.lastWarpTime
+                self.stateLock.unlock()
+
+                guard isActive, let pending = pending else { return }
                 let target = pending.point
 
                 let now = CACurrentMediaTime()
-                let moved = self.lastWarpedPos.map { hypot(target.x - $0.x, target.y - $0.y) >= 0.5 } ?? true
-                if !moved && (now - self.lastWarpTime) < 0.05 {
+                let moved = prevWarped.map { hypot(target.x - $0.x, target.y - $0.y) >= 0.5 } ?? true
+                if !moved && (now - prevTime) < 0.05 {
                     return
                 }
 
+                self.stateLock.lock()
                 self.lastWarpedPos = target
                 self.lastWarpTime = now
                 if pending.suppressNextDelta {
                     self.skipNextRawDelta = true
                 }
+                self.stateLock.unlock()
 
                 // Move hardware cursor directly without posting synthetic events,
                 // and reset macOS's post-warp local event suppression interval.

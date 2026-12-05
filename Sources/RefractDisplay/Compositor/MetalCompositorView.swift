@@ -1,8 +1,8 @@
 import Foundation
 import AppKit
 import QuartzCore
+import CoreVideo
 import Metal
-import MetalKit
 import simd
 
 struct CompositorConfig {
@@ -185,7 +185,7 @@ private struct SlotScaleCache {
     var lastFrameID: UInt64
 }
 
-final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
+final class MetalCompositorRenderer {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let simpleTexturePipeline: MTLRenderPipelineState
@@ -196,19 +196,15 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
     private let useHighQualityScaling: Bool
     private var scaleCache: [Int: SlotScaleCache] = [:]
 
-    var config: CompositorConfig
-
     init?(
         device: MTLDevice,
         frameStore: FrameStore,
-        config: CompositorConfig = CompositorConfig(),
         useHighQualityScaling: Bool = true
     ) {
         guard let queue = device.makeCommandQueue() else { return nil }
         self.device = device
         self.commandQueue = queue
         self.frameStore = frameStore
-        self.config = config
         self.useHighQualityScaling = useHighQualityScaling
 
         do {
@@ -237,16 +233,6 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
             AppLogger.log("Metal pipeline error: \(error.localizedDescription)")
             return nil
         }
-
-        super.init()
-    }
-
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-
-    func draw(in view: MTKView) {
-        guard let drawable = view.currentDrawable else { return }
-        let backingScale = Float(view.window?.backingScaleFactor ?? 2.0)
-        render(into: drawable, drawableSize: view.drawableSize, backingScale: backingScale, config: config)
     }
 
     private func obtainScaleCache(slotIndex: Int, srcW: Int, srcH: Int, dstW: Int, dstH: Int) -> SlotScaleCache? {
@@ -452,38 +438,193 @@ final class MetalCompositorRenderer: NSObject, MTKViewDelegate {
     }
 }
 
-/// Fullscreen 60fps CVDisplayLink-driven output view for the isolated physical display.
-final class MetalCompositorView: MTKView {
-    private var renderer: MetalCompositorRenderer?
+/// Fullscreen VSync-driven output view for the isolated physical display.
+/// Runs `nextDrawable()` and Metal encoding entirely on a dedicated `.userInteractive` queue
+/// driven by `CVDisplayLink` (never touches the main thread at 60Hz) and skips unchanged frames.
+final class MetalCompositorView: NSView {
+    private let metalLayer = CAMetalLayer()
+    private let renderer: MetalCompositorRenderer?
+    private let frameStore: FrameStore
+    private let renderQueue = DispatchQueue(label: "local.kosei.refractdisplay.output", qos: .userInteractive)
+    private let stateLock = NSLock()
+
+    private var config: CompositorConfig
+    private var targetDisplayID: CGDirectDisplayID
+    private var drawableSize: CGSize = .zero
+    private var backingScale: Float = 1.0
+    private var isRendering = false
+    private var needsRedraw = true
+    private var lastRenderedVersion: UInt64 = .max
+    private var displayLink: CVDisplayLink?
 
     init(
         frame: CGRect,
         device: MTLDevice,
         frameStore: FrameStore,
-        config: CompositorConfig = CompositorConfig()
+        config: CompositorConfig = CompositorConfig(),
+        displayID: CGDirectDisplayID
     ) {
-        super.init(frame: frame, device: device)
-        self.colorPixelFormat = .bgra8Unorm
-        self.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        self.preferredFramesPerSecond = 60
-        self.framebufferOnly = true
-        self.layer?.isOpaque = true
-        self.isPaused = false
-        self.enableSetNeedsDisplay = false
+        self.frameStore = frameStore
+        self.config = config
+        self.targetDisplayID = displayID
+        self.renderer = MetalCompositorRenderer(device: device, frameStore: frameStore, useHighQualityScaling: true)
+        super.init(frame: frame)
 
-        if let r = MetalCompositorRenderer(device: device, frameStore: frameStore, config: config) {
-            self.renderer = r
-            self.delegate = r
-        }
+        wantsLayer = true
+        metalLayer.device = device
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.framebufferOnly = true
+        metalLayer.isOpaque = true
+        metalLayer.displaySyncEnabled = true
+        metalLayer.maximumDrawableCount = 3
+        layer = metalLayer
+
+        updateDrawableMetrics()
+        startDisplayLink(for: displayID)
     }
 
     @available(*, unavailable)
-    required init(coder: NSCoder) {
+    required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func makeBackingLayer() -> CALayer {
+        metalLayer
+    }
+
+    override func layout() {
+        super.layout()
+        updateDrawableMetrics()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateDrawableMetrics()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateDrawableMetrics()
+    }
+
     func updateConfig(_ config: CompositorConfig) {
-        renderer?.config = config
+        stateLock.lock()
+        self.config = config
+        self.needsRedraw = true
+        stateLock.unlock()
+    }
+
+    func updateDisplayID(_ displayID: CGDirectDisplayID) {
+        targetDisplayID = displayID
+        if let link = displayLink {
+            CVDisplayLinkSetCurrentCGDisplay(link, displayID)
+        } else {
+            startDisplayLink(for: displayID)
+        }
+        updateDrawableMetrics()
+    }
+
+    func stop() {
+        if let link = displayLink {
+            CVDisplayLinkStop(link)
+            displayLink = nil
+        }
+    }
+
+    private func updateDrawableMetrics() {
+        let scale = window?.backingScaleFactor
+            ?? DisplayDetector.screen(for: targetDisplayID)?.backingScaleFactor
+            ?? 1.0
+        metalLayer.contentsScale = scale
+        let w = max(1, round(bounds.width * scale))
+        let h = max(1, round(bounds.height * scale))
+        let newSize = CGSize(width: w, height: h)
+        if metalLayer.drawableSize != newSize {
+            metalLayer.drawableSize = newSize
+        }
+        stateLock.lock()
+        drawableSize = newSize
+        backingScale = Float(scale)
+        needsRedraw = true
+        stateLock.unlock()
+    }
+
+    private func startDisplayLink(for displayID: CGDirectDisplayID) {
+        stop()
+        var linkOut: CVDisplayLink?
+        if CVDisplayLinkCreateWithCGDisplay(displayID, &linkOut) != kCVReturnSuccess || linkOut == nil {
+            CVDisplayLinkCreateWithActiveCGDisplays(&linkOut)
+        }
+        guard let link = linkOut else { return }
+
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        let callback: CVDisplayLinkOutputCallback = { _, _, _, _, _, context -> CVReturn in
+            guard let context = context else { return kCVReturnSuccess }
+            let view = Unmanaged<MetalCompositorView>.fromOpaque(context).takeUnretainedValue()
+            view.displayLinkTick()
+            return kCVReturnSuccess
+        }
+        CVDisplayLinkSetOutputCallback(link, callback, userInfo)
+        CVDisplayLinkStart(link)
+        self.displayLink = link
+    }
+
+    private func displayLinkTick() {
+        let currentVersion = frameStore.version
+
+        stateLock.lock()
+        if isRendering {
+            stateLock.unlock()
+            return
+        }
+        if !needsRedraw && currentVersion == lastRenderedVersion {
+            stateLock.unlock()
+            return
+        }
+        let size = drawableSize
+        let scale = backingScale
+        let cfg = config
+        guard size.width >= 1, size.height >= 1 else {
+            stateLock.unlock()
+            return
+        }
+        isRendering = true
+        needsRedraw = false
+        lastRenderedVersion = currentVersion
+        stateLock.unlock()
+
+        let layerRef = metalLayer
+        let rendererRef = renderer
+        renderQueue.async { [weak self] in
+            defer {
+                if let self = self {
+                    self.stateLock.lock()
+                    self.isRendering = false
+                    self.stateLock.unlock()
+                }
+            }
+            autoreleasepool {
+                guard let drawable = layerRef.nextDrawable(),
+                      let rendererRef = rendererRef else {
+                    if let self = self {
+                        self.stateLock.lock()
+                        self.needsRedraw = true
+                        self.stateLock.unlock()
+                    }
+                    return
+                }
+                rendererRef.render(
+                    into: drawable,
+                    drawableSize: size,
+                    backingScale: scale,
+                    config: cfg
+                )
+            }
+        }
+    }
+
+    deinit {
+        stop()
     }
 }
 
@@ -503,7 +644,7 @@ final class PreviewMetalView: NSView {
     private var occlusionObserver: NSObjectProtocol?
     private var spaceObserver: NSObjectProtocol?
     private var needsStaticRedraw = true
-    private var lastHadFrames = false
+    private var lastRenderedVersion: UInt64 = .max
 
     init(frame: CGRect, device: MTLDevice, frameStore: FrameStore, config: CompositorConfig) {
         self.frameStore = frameStore
@@ -511,7 +652,6 @@ final class PreviewMetalView: NSView {
         self.renderer = MetalCompositorRenderer(
             device: device,
             frameStore: frameStore,
-            config: config,
             useHighQualityScaling: false
         )
         super.init(frame: frame)
@@ -619,8 +759,8 @@ final class PreviewMetalView: NSView {
             return
         }
 
-        let hasFrames = frameStore.hasFrames
-        guard hasFrames || lastHadFrames || needsStaticRedraw else { return }
+        let currentVersion = frameStore.version
+        guard needsStaticRedraw || currentVersion != lastRenderedVersion else { return }
 
         renderLock.lock()
         if isRendering {
@@ -630,9 +770,6 @@ final class PreviewMetalView: NSView {
         isRendering = true
         renderLock.unlock()
 
-        lastHadFrames = hasFrames
-        needsStaticRedraw = false
-
         let drawableSize = metalLayer.drawableSize
         guard drawableSize.width >= 1, drawableSize.height >= 1 else {
             renderLock.lock()
@@ -640,6 +777,10 @@ final class PreviewMetalView: NSView {
             renderLock.unlock()
             return
         }
+
+        lastRenderedVersion = currentVersion
+        needsStaticRedraw = false
+
         let backingScale = Float(metalLayer.contentsScale)
         let currentConfig = config
         let layerRef = metalLayer
@@ -656,6 +797,9 @@ final class PreviewMetalView: NSView {
             autoreleasepool {
                 guard let drawable = layerRef.nextDrawable(),
                       let rendererRef = rendererRef else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.needsStaticRedraw = true
+                    }
                     return
                 }
                 rendererRef.render(

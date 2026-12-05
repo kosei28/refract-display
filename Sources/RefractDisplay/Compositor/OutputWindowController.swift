@@ -59,6 +59,7 @@ final class OutputWindowController {
             existing.level = level
             existing.setFrame(targetFrame, display: true)
             view.frame = NSRect(origin: .zero, size: targetFrame.size)
+            view.updateDisplayID(displayID)
             view.updateConfig(config)
             existing.orderFrontRegardless()
             AppLogger.log("OutputWindow: updated on displayID=\(displayID) target=\(NSStringFromRect(targetFrame)) actual=\(NSStringFromRect(existing.frame))")
@@ -91,7 +92,8 @@ final class OutputWindowController {
             frame: NSRect(origin: .zero, size: targetFrame.size),
             device: device,
             frameStore: frameStore,
-            config: config
+            config: config,
+            displayID: displayID
         )
         view.autoresizingMask = [.width, .height]
         win.contentView = view
@@ -118,7 +120,7 @@ final class OutputWindowController {
     }
 
     func hide() {
-        metalView?.isPaused = true
+        metalView?.stop()
         window?.orderOut(nil)
         window = nil
         metalView = nil

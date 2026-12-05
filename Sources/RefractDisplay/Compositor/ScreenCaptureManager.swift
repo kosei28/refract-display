@@ -18,12 +18,21 @@ final class FrameStore {
     private var frames: [CapturedFrame?] = []
     private var _hasFrames: Bool = false
     private var nextFrameID: UInt64 = 1
+    private var _version: UInt64 = 0
+    private var flushCounter: Int = 0
 
     var hasFrames: Bool {
         lock.lock()
         let result = _hasFrames
         lock.unlock()
         return result
+    }
+
+    var version: UInt64 {
+        lock.lock()
+        let v = _version
+        lock.unlock()
+        return v
     }
 
     init(device: MTLDevice) {
@@ -36,6 +45,7 @@ final class FrameStore {
         lock.lock()
         frames = Array(repeating: nil, count: max(0, slotCount))
         _hasFrames = false
+        _version &+= 1
         lock.unlock()
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
@@ -66,6 +76,7 @@ final class FrameStore {
             return
         }
 
+        var shouldFlush = false
         lock.lock()
         if slotIndex >= 0 && slotIndex < frames.count {
             let fid = nextFrameID
@@ -76,8 +87,20 @@ final class FrameStore {
                 frameID: fid
             )
             _hasFrames = true
+            _version &+= 1
+        }
+        flushCounter += 1
+        if flushCounter >= 60 {
+            flushCounter = 0
+            shouldFlush = true
         }
         lock.unlock()
+
+        // Periodically flush CVMetalTextureCache on the capture queue so stale IOSurface
+        // wrappers do not accumulate and trigger intermittent eviction stalls.
+        if shouldFlush {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
     }
 
     func snapshot() -> [CapturedFrame?] {

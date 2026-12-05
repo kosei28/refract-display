@@ -30,7 +30,6 @@ let package = Package(
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("Metal"),
-                .linkedFramework("MetalKit"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("ApplicationServices")
             ]

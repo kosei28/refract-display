@@ -1,6 +1,6 @@
 import SwiftUI
 import AppKit
-import MetalKit
+import Metal
 
 struct LivePreviewRepresentable: NSViewRepresentable {
     let device: MTLDevice
